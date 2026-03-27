@@ -1,135 +1,84 @@
-// Compile: nvcc -O3 -std=c++17 -arch=sm_75 bench_cuda_L1_kernels.cu -o bench_cuda_L1_kernels // Perintah kompilasi
+#include <cuda_runtime.h>
+#include <cstdio>
+#include <vector>
+#include <chrono>
 
-#include <cuda_runtime.h>                                                      // Header CUDA runtime API (cudaMalloc, cudaMemcpy, cudaEvent, dll.)
-#include <cstdio>                                                              // Header I/O C (printf, fprintf)
-#include <cstdlib>                                                             // Header util C (exit/std::exit)
-#include <vector>                                                              // std::vector untuk buffer host dan list timing
-#include <algorithm>                                                           // std::sort untuk median
-#include <chrono>                                                              // std::chrono untuk timing end-to-end di CPU
-#include <random>
-
-#define CUDA_CHECK(x) do {                                                     /* Makro: wrap call CUDA sekaligus cek error */ \
-  cudaError_t err = (x);                                                       /* Jalankan call CUDA dan simpan statusnya */ \
-  if (err != cudaSuccess) {                                                    /* Jika gagal */ \
-    fprintf(stderr, "CUDA error %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(err)); /* Print file:line + pesan error */ \
-    std::exit(1);                                                              /* Keluar program dengan error */ \
-  }                                                                            /* end if */ \
-} while(0)                                                                     /* do-while supaya makro bertingkah seperti 1 statement */
-
-static void fill_vec(float* x, int n, uint32_t seed){                          // Isi vektor host x panjang n dengan angka random [0,1]
-  std::mt19937 rng(seed);                                                      // engine (Mersenne Twister 32-bit)
-  std::uniform_real_distribution<float> dist(0.0f, 1.0f);                      // distribusi uniform
-
-  for (int i = 0; i < n; i++) {
-    x[i] = dist(rng);                                                           // generate float random
-  }
+// Makro untuk validasi setiap fungsi CUDA agar program berhenti jika ada error
+#define CHECK(call) { \
+    const cudaError_t error = call; \
+    if (error != cudaSuccess) { \
+        printf("Error: %s:%d, reason: %s\n", __FILE__, __LINE__, cudaGetErrorString(error)); \
+        exit(1); \
+    } \
 }
 
-static double median(std::vector<double>& xs){                                 // Hitung median dari vector waktu (ms)
-  std::sort(xs.begin(), xs.end());                                             // Urutkan data agar median mudah diambil
-  int m = (int)xs.size();                                                      // Jumlah elemen
-  if (m & 1) return xs[m/2];                                                   // Jika ganjil, ambil elemen tengah
-  return 0.5 * (xs[m/2 - 1] + xs[m/2]);                                        // Jika genap, rata-rata dua elemen tengah
+// Kernel L1 Dot Product: menghitung perkalian elemen-per-elemen dan menjumlahkannya
+__global__ void l1_dot_kernel(const float* a, const float* b, float* out, int n) {
+    extern __shared__ float smem[]; 
+    int tid = threadIdx.x;
+    int idx = blockIdx.x * blockDim.x + tid; // Menghitung indeks global menggunakan variabel built-in
+    int stride = blockDim.x * gridDim.x;  // Menghitung banyaknya thread yang bekerja
+
+    float acc = 0.0f;
+    for (int i = idx; i < n; i += stride) {
+        acc += a[i] * b[i];
+    }
+
+    smem[tid] = acc; // store hasil dari masing-masing perkalian sesuai index ke variabel shared memory
+    __syncthreads(); // tunggu hingga proses di threads lain selesai
+
+    // Reduksi paralel untuk menjumlahkan hasil di dalam satu blok
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) smem[tid] += smem[tid + s];
+        __syncthreads();
+    }
+
+    if (tid == 0) atomicAdd(out, smem[0]); // Menambahkan hasil akhir blok ke memori global
 }
 
-static double event_ms(cudaEvent_t a, cudaEvent_t b){                          // Helper: durasi antara dua CUDA event dalam ms
-  float ms = 0.0f;                                                             // variabel durasi (float)
-  CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));                                 // Hitung selisih event di GPU timeline
-  return (double)ms;                                                           // Kembalikan sebagai double
-}
+int main() {
+    // Berbagai ukuran vektor untuk dibandingkan
+    std::vector<int> sizes = {10, 100, 1000, 10000, 30000};
+    printf("Vector_Size,E2E_Time_ms\n");
 
-__global__ void l1_dot_kernel(const float* a, const float* b, float* out, int n){ // Kernel L1 dot: out = sum_i a[i]*b[i]
-  extern __shared__ float smem[];                                              // Shared memory dinamis untuk reduksi per-block
-  int tid = threadIdx.x;                                                       // ID thread dalam block
-  int idx = blockIdx.x * blockDim.x + tid;                                     // Indeks global awal yang ditangani thread
-  int stride = blockDim.x * gridDim.x;                                         // Stride untuk grid-stride loop (menutup n besar)
+    for (int n : sizes) {
+        // Persiapan data di Host (CPU)
+        std::vector<float> h_a(n, 1.0f), h_b(n, 2.0f);  // inisiasi vektor a dan b yang ada di host dengan panjang/dimensi n berisi nilai 1.0 dan 2.0
+        float h_out = 0;  // inisiasi variabel untuk nilai hasil di host
 
-  float acc = 0.0f;                                                            // Akumulator lokal thread
-  for (int i = idx; i < n; i += stride) {                                      // Setiap thread memproses beberapa elemen dengan stride
-    acc += a[i] * b[i];                                                        // Tambahkan hasil perkalian ke akumulator
-  }                                                                            // End loop grid-stride
+        float *d_a, *d_b, *d_out;   // inisiasi vektor a dan b yang ada di device/gpu
+        CHECK(cudaMalloc(&d_a, n * sizeof(float))); // alokasi variabel a dengan ukuran n di gpu
+        CHECK(cudaMalloc(&d_b, n * sizeof(float))); // alokasi variabel b dengan ukuran n di gpu
+        CHECK(cudaMalloc(&d_out, sizeof(float))); // alokasi variabel out di device/gpu
 
-  smem[tid] = acc;                                                             // Simpan akumulator thread ke shared memory
-  __syncthreads();                                                             // Sinkronisasi agar semua smem terisi
+        // Konfigurasi Grid dan Block
+        int threadsPerBlock = 256;
+        int blocksPerGrid = std::min(1024, (n + threadsPerBlock - 1) / threadsPerBlock);  // dinamis, minimum antara 1024 dan 1 + (n-1)/threadperblock (blockdim.x)
+        size_t sharedMemSize = threadsPerBlock * sizeof(float); // mem size jumlah thhread per blok x ukuran float (4 byte / 32 bit)
+        // --- MULAI PENGUKURAN E2E ---
+        // Mencakup transfer data H2D, eksekusi kernel, dan transfer D2H
+        auto start_e2e = std::chrono::high_resolution_clock::now();
 
-  for (int s = blockDim.x/2; s > 0; s >>= 1) {                                 // Reduksi paralel: bagi dua tiap tahap
-    if (tid < s) smem[tid] += smem[tid + s];                                   // Jumlahkan pasangan elemen
-    __syncthreads();                                                           // Sinkronisasi sebelum tahap berikutnya
-  }                                                                            // End reduction loop
+        // host to device
+        CHECK(cudaMemcpy(d_a, h_a.data(), n * sizeof(float), cudaMemcpyHostToDevice)); // copy variabel a dari host ke device
+        CHECK(cudaMemcpy(d_b, h_b.data(), n * sizeof(float), cudaMemcpyHostToDevice)); // copy variabel b dari host ke device
+        CHECK(cudaMemset(d_out, 0, sizeof(float))); // set nilai variabel out di device
 
-  if (tid == 0) atomicAdd(out, smem[0]);                                       // Thread 0 tiap block menambahkan hasil block ke out (atomic)
-}
+        l1_dot_kernel<<<blocksPerGrid, threadsPerBlock, sharedMemSize>>>(d_a, d_b, d_out, n);
+        
+        // device to host
+        CHECK(cudaMemcpy(&h_out, d_out, sizeof(float), cudaMemcpyDeviceToHost)); // copy variabel out dari device ke host
+        CHECK(cudaDeviceSynchronize()); // Memastikan GPU selesai sebelum menghentikan timer
 
-int main(){                                                                    // Entry point program
-  std::vector<int> sizes = {10, 100, 1000, 10000, 30000};                      // Daftar ukuran vektor yang dibenchmark (maks 30k)
-  printf("level,shape,cuda_kernel_ms,cuda_e2e_ms\n");                          // Header CSV output
+        auto end_e2e = std::chrono::high_resolution_clock::now();
+        std::chrono::duration<double, std::milli> elapsed = end_e2e - start_e2e;
+        // --- SELESAI PENGUKURAN E2E ---
 
-  for (int n : sizes) {                                                        // Loop setiap ukuran n
-    std::vector<float> ha(n), hb(n);                                           // Buffer host untuk vektor a dan b
-    fill_vec(ha.data(), n, 123u + n);                                          // Isi a host dengan random
-    fill_vec(hb.data(), n, 456u + n);                                          // Isi b host dengan random
+        printf("%d,%.4f\n", n, elapsed.count());
 
-    float *da = nullptr, *db = nullptr, *dout = nullptr;                       // Pointer device (VRAM) untuk a,b,output
-    CUDA_CHECK(cudaMalloc(&da, (size_t)n * sizeof(float)));                    // Alokasi VRAM untuk a
-    CUDA_CHECK(cudaMalloc(&db, (size_t)n * sizeof(float)));                    // Alokasi VRAM untuk b
-    CUDA_CHECK(cudaMalloc(&dout, sizeof(float)));                              // Alokasi VRAM untuk output scalar
+        // hapus variabel yang sudah tidak digunakan GPU
+        cudaFree(d_a); cudaFree(d_b); cudaFree(d_out);
+    }
 
-    int threads = 256;                                                         // Threads per block
-    int blocks  = std::min(1024, (n + threads - 1) / threads);                 // Banyak block (dibatasi 1024)
-    size_t shmem = (size_t)threads * sizeof(float);                            // Shared memory per block untuk reduksi
-
-    CUDA_CHECK(cudaMemcpy(da, ha.data(), (size_t)n*sizeof(float), cudaMemcpyHostToDevice)); // Copy a: H2D
-    CUDA_CHECK(cudaMemcpy(db, hb.data(), (size_t)n*sizeof(float), cudaMemcpyHostToDevice)); // Copy b: H2D
-    CUDA_CHECK(cudaMemset(dout, 0, sizeof(float)));                            // Set output = 0
-    l1_dot_kernel<<<blocks, threads, shmem>>>(da, db, dout, n);                // Launch kernel warmup
-    CUDA_CHECK(cudaDeviceSynchronize());                                       // Tunggu kernel selesai (sinkron)
-
-    int reps = (n <= 10000) ? 30 : 15;                                         // Jumlah repetisi kernel timing
-    std::vector<double> ker;                                                   // Simpan sampel kernel time (ms)
-    std::vector<double> e2e;                                                   // Simpan sampel end-to-end time (ms)
-    ker.reserve(reps);                                                         // Reserve agar tidak sering realloc
-    e2e.reserve(std::max(5, reps/4));                                          // Reserve untuk e2e
-
-    cudaEvent_t s, e;                                                          // CUDA events untuk timing kernel
-    CUDA_CHECK(cudaEventCreate(&s));                                           // Buat event start
-    CUDA_CHECK(cudaEventCreate(&e));                                           // Buat event end
-
-    for (int r = 0; r < reps; r++) {                                           // Loop untuk mengukur kernel-only
-      CUDA_CHECK(cudaMemset(dout, 0, sizeof(float)));                          // Reset output tiap run
-      CUDA_CHECK(cudaEventRecord(s));                                          // Rekam event start
-      l1_dot_kernel<<<blocks, threads, shmem>>>(da, db, dout, n);              // Launch kernel
-      CUDA_CHECK(cudaEventRecord(e));                                          // Rekam event end
-      CUDA_CHECK(cudaEventSynchronize(e));                                     // Tunggu sampai kernel selesai
-      ker.push_back(event_ms(s, e));                                           // Simpan durasi kernel (ms)
-    }                                                                          // End kernel timing loop
-
-    int e2e_reps = std::max(5, reps/4);                                        // Repetisi e2e (lebih sedikit)
-    for (int r = 0; r < e2e_reps; r++) {                                       // Loop end-to-end timing
-      float out = 0.0f;                                                        // Buffer host untuk output
-      CUDA_CHECK(cudaDeviceSynchronize());                                     // Pastikan GPU idle sebelum mulai timer
-      auto t0 = std::chrono::high_resolution_clock::now();                     // Start timer CPU
-
-      CUDA_CHECK(cudaMemcpy(da, ha.data(), (size_t)n*sizeof(float), cudaMemcpyHostToDevice)); // H2D a
-      CUDA_CHECK(cudaMemcpy(db, hb.data(), (size_t)n*sizeof(float), cudaMemcpyHostToDevice)); // H2D b
-      CUDA_CHECK(cudaMemset(dout, 0, sizeof(float)));                          // Reset output
-      l1_dot_kernel<<<blocks, threads, shmem>>>(da, db, dout, n);              // Compute
-      CUDA_CHECK(cudaMemcpy(&out, dout, sizeof(float), cudaMemcpyDeviceToHost)); // D2H output
-      CUDA_CHECK(cudaDeviceSynchronize());                                     // Pastikan semua selesai
-
-      auto t1 = std::chrono::high_resolution_clock::now();                     // Stop timer CPU
-      double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();  // Konversi durasi ke ms
-      e2e.push_back(ms);                                                       // Simpan durasi e2e
-      (void)out;                                                               // Hindari warning “unused variable”
-    }                                                                          // End e2e timing loop
-
-    printf("L1,v(%d)·v(%d),%.6f,%.6f\n", n, n, median(ker), median(e2e));      // Cetak median kernel & e2e dalam format CSV
-
-    CUDA_CHECK(cudaEventDestroy(s));                                           // Hapus event start
-    CUDA_CHECK(cudaEventDestroy(e));                                           // Hapus event end
-    CUDA_CHECK(cudaFree(da));                                                  // Free VRAM a
-    CUDA_CHECK(cudaFree(db));                                                  // Free VRAM b
-    CUDA_CHECK(cudaFree(dout));                                                // Free VRAM output
-  }                                                                            // End loop sizes
-
-  return 0;                                                                    // Selesai
+    return 0;
 }
